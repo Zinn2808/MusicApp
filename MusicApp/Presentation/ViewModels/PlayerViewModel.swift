@@ -13,6 +13,15 @@ class PlayerViewModel: ObservableObject {
     @Published var playbackPosition: TimeInterval = 0
     @Published var duration: TimeInterval? = nil
     @Published var playbackRate: Float = 1.0
+    @Published var floatingVisible: Bool = true // controls whether the floating mini-player is shown
+
+    // Favorites store (simple UserDefaults-backed set of episode IDs)
+    @Published private(set) var favorites: Set<String> = []
+
+    var isCurrentFavorite: Bool {
+        guard let id = currentEpisode?.id else { return false }
+        return favorites.contains(id)
+    }
 
     private let player = AudioPlayerManager.shared
     private var progressTimer: Timer?
@@ -20,6 +29,7 @@ class PlayerViewModel: ObservableObject {
     init() {
         player.delegate = self
         startObservers()
+        loadFavorites()
         // Remote commands
         RemoteCommandCenterManager.shared.setupCommands(playHandler: { [weak self] in self?.player.resume() }, pauseHandler: { [weak self] in self?.player.pause() }, nextHandler: { /* TODO */ }, prevHandler: { /* TODO */ }, seekHandler: { _ in return .success })
         // audio session notifications
@@ -44,12 +54,34 @@ class PlayerViewModel: ObservableObject {
 
     func play(episode: Episode) async {
         currentEpisode = episode
-        // if episode has saved position ask to resume (UI prompt can be added) - for now auto-resume
-        if episode.isDownloaded, let local = episode.localFileURL {
-            player.playLocal(url: local)
-        } else {
-            player.play(url: episode.audioURL)
+        // ensure floating mini-player is visible when a new episode is played
+        floatingVisible = true
+
+        // Check repository for any local file updated after download
+        if let local = await PodcastRepository.shared.localFileURL(forEpisodeID: episode.id) {
+            // confirm file exists
+            if FileManager.default.fileExists(atPath: local.path) {
+                print("[PlayerViewModel] Found local file for episode \(episode.id): \(local.path). Playing local.")
+                // update currentEpisode metadata
+                currentEpisode?.isDownloaded = true
+                currentEpisode?.localFileURL = local
+                player.playLocal(url: local)
+                startSavingProgress()
+                // update now playing
+                DispatchQueue.global().async {
+                    var image: UIImage? = nil
+                    if let url = episode.artworkURL, let data = try? Data(contentsOf: url), let img = UIImage(data: data) { image = img }
+                    NowPlayingInfoManager.shared.updateNowPlaying(title: episode.title, artist: nil, duration: episode.duration, elapsed: 0, artwork: image)
+                }
+                return
+            } else {
+                print("[PlayerViewModel] Repository returned local URL but file not found at path: \(local.path). Falling back to streaming.")
+            }
         }
+
+        // fallback to streaming URL
+        print("[PlayerViewModel] Playing remote URL: \(episode.audioURL.absoluteString)")
+        player.play(url: episode.audioURL)
         startSavingProgress()
         // update now playing
         DispatchQueue.global().async {
@@ -142,6 +174,44 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
+    /// Hide floating mini-player but keep playback running.
+    func closeFloating() {
+        floatingVisible = false
+    }
+
+    // MARK: - Favorites
+    private let favoritesKey = "MusicApp.Favorites"
+
+    private func loadFavorites() {
+        if let arr = UserDefaults.standard.array(forKey: favoritesKey) as? [String] {
+            favorites = Set(arr)
+        } else {
+            favorites = []
+        }
+    }
+
+    private func saveFavorites() {
+        UserDefaults.standard.set(Array(favorites), forKey: favoritesKey)
+    }
+
+    func toggleFavorite(for episode: Episode) {
+        if favorites.contains(episode.id) {
+            favorites.remove(episode.id)
+        } else {
+            favorites.insert(episode.id)
+        }
+        saveFavorites()
+        // update currentEpisode binding if needed
+        if let ep = currentEpisode, ep.id == episode.id {
+            // trigger change
+            currentEpisode = ep
+        }
+    }
+
+    func toggleCurrentFavorite() {
+        guard let ep = currentEpisode else { return }
+        toggleFavorite(for: ep)
+    }
 }
 
 extension PlayerViewModel: AudioPlayerDelegate {

@@ -110,6 +110,46 @@ final class PodcastRepository: PodcastRepositoryProtocol {
         }
     }
 
+    func setLocalPath(forEpisodeID episodeID: String, localPath: String) async {
+        // find the episode in episodesStore and update its localFileURL & isDownloaded
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async(flags: .barrier) {
+                var changed = false
+                for (key, var list) in self.episodesStore {
+                    if let idx = list.firstIndex(where: { $0.id == episodeID }) {
+                        var ep = list[idx]
+                        ep.isDownloaded = true
+                        ep.localFileURL = URL(fileURLWithPath: localPath)
+                        list[idx] = ep
+                        self.episodesStore[key] = list
+                        changed = true
+                        break
+                    }
+                }
+                if changed {
+                    do { try self.saveEpisodesToDisk() } catch { print("PodcastRepository: failed saving episodes after setLocalPath: \(error)") }
+                    NotificationCenter.default.post(name: .episodesUpdated, object: nil)
+                }
+                cont.resume(returning: ())
+            }
+        }
+    }
+
+    /// Return local file URL if any for the given episode id
+    func localFileURL(forEpisodeID episodeID: String) async -> URL? {
+        return await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            queue.async {
+                for (_, list) in self.episodesStore {
+                    if let ep = list.first(where: { $0.id == episodeID }), let url = ep.localFileURL {
+                        cont.resume(returning: url)
+                        return
+                    }
+                }
+                cont.resume(returning: nil)
+            }
+        }
+    }
+
     // MARK: - Persistence
     private func loadFromDisk() {
         do {
@@ -201,6 +241,7 @@ final class PodcastRepository: PodcastRepositoryProtocol {
 // Notification helper used by view models to observe repository changes
 extension Notification.Name {
     static let podcastsUpdated = Notification.Name("PodcastRepository.PodcastsUpdated")
+    static let episodesUpdated = Notification.Name("PodcastRepository.EpisodesUpdated")
 }
 
 // Validate stored podcasts by attempting to parse their feed. Remove those that fail parsing.

@@ -21,6 +21,10 @@ final class AudioPlayerManager: NSObject {
 
     private var timeObserver: Any?
     private var desiredRate: Float = 1.0
+    private var currentItemStatusObserver: NSKeyValueObservation?
+    private var timeControlObserver: NSKeyValueObservation?
+    private var itemBufferEmptyObserver: NSKeyValueObservation?
+    private var itemLikelyToKeepUpObserver: NSKeyValueObservation?
 
     override init() {
         super.init()
@@ -32,6 +36,10 @@ final class AudioPlayerManager: NSObject {
             player.removeTimeObserver(token)
         }
         NotificationCenter.default.removeObserver(self)
+        currentItemStatusObserver?.invalidate()
+        timeControlObserver?.invalidate()
+        itemBufferEmptyObserver?.invalidate()
+        itemLikelyToKeepUpObserver?.invalidate()
     }
 
     private func setupObservers() {
@@ -44,6 +52,14 @@ final class AudioPlayerManager: NSObject {
             let state = AudioPlayerState(isPlaying: self.player.timeControlStatus == .playing, currentTime: time.seconds, duration: duration, rate: self.player.rate)
             self.delegate?.audioPlayerDidUpdateState(state)
         }
+
+        // Observe player's timeControlStatus for debugging
+        timeControlObserver = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] p, change in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                print("[AudioPlayerManager] timeControlStatus changed: \(p.timeControlStatus)")
+            }
+        }
     }
 
     // MARK: - Read-only properties
@@ -54,18 +70,57 @@ final class AudioPlayerManager: NSObject {
 
     // MARK: - Playback controls
     func play(url: URL) {
-        let item = AVPlayerItem(url: url)
-        player.replaceCurrentItem(with: item)
-        // activate audio session
-        AudioSessionManager.shared.activateForPlayback()
-        // try to respect desiredRate
-        player.play()
-        if desiredRate != 1.0 {
-            player.rate = desiredRate
+        let asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        // If playing local file, avoid automatic stalling minimization to start playback immediately
+        if url.isFileURL {
+            player.automaticallyWaitsToMinimizeStalling = false
+            print("[AudioPlayerManager] Playing local file, set automaticallyWaitsToMinimizeStalling = false")
+        } else {
+            player.automaticallyWaitsToMinimizeStalling = true
+            print("[AudioPlayerManager] Playing remote stream, set automaticallyWaitsToMinimizeStalling = true")
         }
-        // notify play started
-        NotificationCenter.default.post(name: .audioPlaybackStarted, object: nil)
-    }
+        // Clean up observers for previous item
+        currentItemStatusObserver?.invalidate()
+        itemBufferEmptyObserver?.invalidate()
+        itemLikelyToKeepUpObserver?.invalidate()
+         // Observe status and reasonForWaitingToPlay for the new item
+         currentItemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] it, change in
+             DispatchQueue.main.async {
+                 switch it.status {
+                 case .readyToPlay:
+                     print("[AudioPlayerManager] AVPlayerItem readyToPlay")
+                 case .failed:
+                     print("[AudioPlayerManager] AVPlayerItem failed: \(String(describing: it.error))")
+                 case .unknown:
+                     print("[AudioPlayerManager] AVPlayerItem status unknown")
+                 @unknown default:
+                     print("[AudioPlayerManager] AVPlayerItem status unknown default")
+                 }
+             }
+         }
+        // Observe buffering state on the item
+        itemBufferEmptyObserver = item.observe(\.isPlaybackBufferEmpty, options: [.initial, .new]) { it, change in
+            DispatchQueue.main.async {
+                print("[AudioPlayerManager] isPlaybackBufferEmpty = \(it.isPlaybackBufferEmpty)")
+            }
+        }
+        itemLikelyToKeepUpObserver = item.observe(\.isPlaybackLikelyToKeepUp, options: [.initial, .new]) { it, change in
+            DispatchQueue.main.async {
+                print("[AudioPlayerManager] isPlaybackLikelyToKeepUp = \(it.isPlaybackLikelyToKeepUp)")
+            }
+        }
+         player.replaceCurrentItem(with: item)
+         // activate audio session
+         AudioSessionManager.shared.activateForPlayback()
+         // try to respect desiredRate
+         player.play()
+         if desiredRate != 1.0 {
+             player.rate = desiredRate
+         }
+         // notify play started
+         NotificationCenter.default.post(name: .audioPlaybackStarted, object: nil)
+     }
 
     func playLocal(url: URL) {
         play(url: url)

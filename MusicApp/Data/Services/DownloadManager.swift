@@ -16,7 +16,9 @@ final class DownloadManager: NSObject, URLSessionDownloadDelegate {
         let id = UUID().uuidString
         let task = session.downloadTask(with: url)
         let model = DownloadTaskModel(id: id, episodeID: episodeID, url: url)
-        tasks[id] = model
+        var m = model
+        m.state = .downloading
+        tasks[id] = m
         urlSessionTasks[id] = task
         task.resume()
         return model
@@ -133,6 +135,10 @@ final class DownloadManager: NSObject, URLSessionDownloadDelegate {
             try fm.moveItem(at: location, to: dest)
             tasks[modelID]?.localFilePath = dest.path
             tasks[modelID]?.state = .completed
+            // persist mapping into repository so episodes know they have local files
+            Task {
+                await PodcastRepository.shared.setLocalPath(forEpisodeID: tasks[modelID]!.episodeID, localPath: dest.path)
+            }
             // notify
             NotificationCenter.default.post(name: .downloadCompleted, object: tasks[modelID])
             print("[DownloadManager] Downloaded \(srcURL) -> \(dest.path)")
